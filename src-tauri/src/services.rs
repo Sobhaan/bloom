@@ -3797,7 +3797,35 @@ fn set_main_appbar_reservation(main_win: tauri::WebviewWindow, reserve: bool) {
         // may look clean while the shell still holds the strip.
         unregister_appbar_native(hwnd);
         MAIN_APPBAR_REGISTERED.store(false, Ordering::Relaxed);
+        fit_main_window_to_monitor(&main_win);
         re_assert_topmost(hwnd);
+    }
+}
+
+/// Stretch the notch window across the full width of its monitor so the
+/// notch, centred with CSS `justify-content: center`, sits in the middle of
+/// the screen. In fixed mode `register_appbar` does this itself. Smart and
+/// peek mode need it too after display changes: Windows can shrink the window
+/// back to its 1920px config width (resolution change, monitor sleep/wake),
+/// which pushes the notch off centre on wider monitors.
+pub fn fit_main_window_to_monitor(main_win: &tauri::WebviewWindow) {
+    let Ok(Some(monitor)) = crate::multimon::target_monitor(main_win.app_handle()) else {
+        return;
+    };
+    let m_pos = monitor.position();
+    let m_size = monitor.size();
+    let scale = monitor.scale_factor();
+    let bloom_scale = crate::utils::get_bloom_scale(main_win.app_handle());
+    let target_height = (420.0 * bloom_scale * scale) as u32;
+    let target_pos = tauri::PhysicalPosition::new(m_pos.x, m_pos.y);
+    let target_size = tauri::PhysicalSize::new(m_size.width, target_height);
+    // Skip when already in place so frequent display/power events do not
+    // cause needless resizes of the webview.
+    if main_win.outer_position().ok() != Some(target_pos) {
+        let _ = main_win.set_position(target_pos);
+    }
+    if main_win.outer_size().ok() != Some(target_size) {
+        let _ = main_win.set_size(target_size);
     }
 }
 
