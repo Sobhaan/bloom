@@ -2053,6 +2053,26 @@ const Dock = memo(function Dock() {
 											? "all windows"
 											: "window"}
 									</div>
+									{contextMenu.app.path !== "start" && (
+										<div
+											className="menu-item quit"
+											onClick={async () => {
+												// Task Manager's "End task": kill the processes behind the
+												// item's windows without asking the app to close.
+												const app = contextMenu.app;
+												const hwnds =
+													app?.all_hwnds?.map(([hwnd]) => hwnd) ?? (app?.hwnd ? [app.hwnd] : []);
+												closeMenu();
+												try {
+													await invoke("end_task", { hwnds });
+												} catch (err) {
+													console.error("Failed to end task:", err);
+												}
+											}}
+										>
+											End task
+										</div>
+									)}
 								</>
 							)}
 						</>

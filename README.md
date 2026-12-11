@@ -36,6 +36,8 @@ Turn it off with `"bloom-multi-monitor": "false"` in `%APPDATA%\com.sehaz.bloom\
 
 **3. Brightness slider works on external monitors.** The brightness worker skipped any physical monitor whose DDC/CI handle was `0`. In dxva2 a handle of 0 is valid and is often the only one, so on desktops with external monitors the slider moved but the screen never changed. Laptop panels, which go through WMI, were not affected. The monitor itself must have DDC/CI enabled, and some monitors ignore brightness while an ECO or contrast mode is on.
 
+**4. End task from the dock.** Right-click a running app's dock icon and pick *End task* to force-end its process, like Task Manager does. The app gets no chance to ask about unsaved work. File Explorer windows are closed normally instead, because `explorer.exe` is also the Windows shell. Apps running as administrator cannot be ended, since Bloom is not elevated.
+
 ### Install this version on another PC
 
 **Easiest:** download `Bloom-3.10.2-optimized-x64-setup.exe` from [Releases](https://github.com/Sobhaan/bloom/releases/latest) and run it. It is not code-signed, so SmartScreen may warn about it: click *More info → Run anyway*.

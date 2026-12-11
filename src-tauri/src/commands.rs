@@ -3212,6 +3212,86 @@ pub async fn close_window(hwnd: isize) {
     .unwrap_or_default();
 }
 
+/// Force-ends the processes behind a dock item's windows, like Task Manager's
+/// "End task": no WM_CLOSE, no chance for the app to ask about unsaved work.
+/// Returns how many processes were ended.
+///
+/// Three kinds of window are never answered by killing their owner process:
+/// Bloom's own, File Explorer's (explorer.exe is also the shell; those windows
+/// get WM_CLOSE instead) and a UWP frame whose app process can't be found
+/// (ApplicationFrameHost.exe hosts every UWP app's frame at once).
+#[tauri::command]
+pub async fn end_task(hwnds: Vec<isize>) -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(move || unsafe {
+        use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        };
+
+        let mut pids: Vec<u32> = Vec::new();
+        for raw in hwnds {
+            let hwnd = HWND(raw as *mut _);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+
+            let mut class = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            if String::from_utf16_lossy(&class[..len]) == "ApplicationFrameWindow" {
+                // The app itself owns the CoreWindow hosted inside the frame.
+                let mut app_pid = 0u32;
+                if let Ok(core) = FindWindowExW(
+                    Some(hwnd),
+                    None,
+                    windows::core::w!("Windows.UI.Core.CoreWindow"),
+                    None,
+                ) {
+                    GetWindowThreadProcessId(core, Some(&mut app_pid));
+                }
+                if app_pid == 0 || app_pid == pid {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    continue;
+                }
+                pid = app_pid;
+            }
+
+            if pid == 0 || crate::multimon::is_bloom_pid(pid) {
+                continue;
+            }
+            let exe = process_image_path(pid).unwrap_or_default().to_lowercase();
+            if exe.ends_with("\\explorer.exe") || exe.ends_with("\\applicationframehost.exe") {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                continue;
+            }
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+
+        let mut ended = 0u32;
+        let mut last_error = None;
+        for pid in pids {
+            match OpenProcess(PROCESS_TERMINATE, false, pid) {
+                Ok(handle) => {
+                    match TerminateProcess(handle, 1) {
+                        Ok(()) => ended += 1,
+                        Err(e) => last_error = Some(e.to_string()),
+                    }
+                    let _ = CloseHandle(handle);
+                }
+                // Typically an app running as administrator.
+                Err(e) => last_error = Some(e.to_string()),
+            }
+        }
+        match (ended, last_error) {
+            (0, Some(e)) => Err(e),
+            _ => Ok(ended),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn re_register_appbars(app: &AppHandle, settings: &HashMap<String, serde_json::Value>) {
     // Reconcile the notch from the live mode: a scale change alters the
     // reserved strip height, and peek/smart must never hold a reservation.
