@@ -1878,10 +1878,10 @@ fn set_physical_monitors_brightness(brightness: u32) {
                 let mut monitors = vec![std::mem::zeroed::<PHYSICAL_MONITOR>(); count as usize];
                 if GetPhysicalMonitorsFromHMONITOR(hmonitor, count, monitors.as_mut_ptr()).as_bool()
                 {
+                    // dxva2 physical monitor handles are small indices and 0 is a
+                    // valid one (often the only one), so it must not be skipped.
                     for mon in &monitors {
-                        if mon.h_physical_monitor != 0 {
-                            let _ = SetMonitorBrightness(mon.h_physical_monitor, brightness);
-                        }
+                        let _ = SetMonitorBrightness(mon.h_physical_monitor, brightness);
                     }
                     let _ = DestroyPhysicalMonitors(count, monitors.as_mut_ptr());
                 }
@@ -2016,7 +2016,8 @@ pub fn setup_brightness_worker() {
 
         let locator: IWbemLocator = match CoCreateInstance(&WbemLocator, None, CLSCTX_ALL) {
             Ok(l) => l,
-            Err(_) => {
+            Err(e) => {
+                crate::diagnostics::record("brightness", &format!("worker exit: WbemLocator {e:?}"));
                 let _ = CoUninitialize();
                 return;
             }
@@ -2033,7 +2034,8 @@ pub fn setup_brightness_worker() {
             None,
         ) {
             Ok(s) => s,
-            Err(_) => {
+            Err(e) => {
+                crate::diagnostics::record("brightness", &format!("worker exit: ConnectServer {e:?}"));
                 let _ = CoUninitialize();
                 return;
             }
