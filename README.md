@@ -38,7 +38,9 @@ Turn it off with `"bloom-multi-monitor": "false"` in `%APPDATA%\com.sehaz.bloom\
 
 ### Install this version on another PC
 
-There is no installer for this fork, so build it once:
+**Easiest:** download `Bloom-3.10.2-optimized-x64-setup.exe` from [Releases](https://github.com/Sobhaan/bloom/releases/latest) and run it. It is not code-signed, so SmartScreen may warn about it: click *More info → Run anyway*.
+
+Or build it yourself:
 
 1. Install [Rust](https://rustup.rs/) (stable, MSVC toolchain), [Bun](https://bun.sh/) and Git. WebView2 ships with Windows 11.
 2. Build:
