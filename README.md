@@ -19,6 +19,41 @@
 
 ---
 
+> [!NOTE]
+> **This is a fork of [little-systems/bloom](https://github.com/little-systems/bloom), based on v3.10.2.** The `optimized` branch adds the changes below. Everything else works like upstream.
+
+### What this fork changes
+
+**1. Multi-monitor support.** Official Bloom only shows the notch and dock on the primary monitor. Here the main process starts one extra Bloom process (a "satellite", `bloom.exe --bloom-satellite <monitor> <pid>`) for each secondary monitor. Each satellite draws its own notch and dock on that screen. The main process keeps the parts that exist once: the native taskbar, the tray icon, the keyboard hook, the volume/brightness HUD, the updater and Settings. Monitors added or removed while Bloom runs are picked up automatically. Pinning or reordering apps on any dock updates every dock. Code: `src-tauri/src/multimon.rs`.
+On a single-monitor PC no satellites start, so nothing changes.
+Turn it off with `"bloom-multi-monitor": "false"` in `%APPDATA%\com.sehaz.bloom\settings.json`.
+
+**2. Lighter on RAM and CPU.**
+- Every WebView2 window runs V8 with `--js-flags=--optimize-for-size` (`tauri.conf.json`).
+- The audio visualizer sends at most one frame per 32 ms tick. Previously it sent about three, and only the newest could be drawn.
+- The visualizer stops entirely while the notch is hidden (smart/peek mode) or a fullscreen app is in front on any monitor. The bars rest once instead of freezing mid-height. Turn the fullscreen pause off with `"bloom-visualizer-pause-in-fullscreen": "false"`.
+- Album artwork, a large data URI, is sent once per track instead of with every media update every two seconds. A notch that reloads asks for it again.
+
+**3. Brightness slider works on external monitors.** The brightness worker skipped any physical monitor whose DDC/CI handle was `0`. In dxva2 a handle of 0 is valid and is often the only one, so on desktops with external monitors the slider moved but the screen never changed. Laptop panels, which go through WMI, were not affected. The monitor itself must have DDC/CI enabled, and some monitors ignore brightness while an ECO or contrast mode is on.
+
+### Install this version on another PC
+
+There is no installer for this fork, so build it once:
+
+1. Install [Rust](https://rustup.rs/) (stable, MSVC toolchain), [Bun](https://bun.sh/) and Git. WebView2 ships with Windows 11.
+2. Build:
+   ```bash
+   git clone -b optimized https://github.com/Sobhaan/bloom.git
+   cd bloom
+   bun install
+   bun run tauri build --no-bundle
+   ```
+3. The app is `src-tauri\target\release\bloom.exe`. Run it from there, or copy it over an existing Bloom install while Bloom is closed. Settings and pinned apps live in `%APPDATA%\com.sehaz.bloom` and carry over.
+
+An official Bloom update replaces the exe with upstream's and removes these changes, so leave auto-update off (`"bloom-auto-update"`, off by default).
+
+---
+
 Bloom makes your Windows desktop feel alive.
 
 Every transition is a physics simulation.
