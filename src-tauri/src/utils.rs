@@ -346,6 +346,13 @@ fn is_placed_rect(rect: &windows::Win32::Foundation::RECT) -> bool {
 }
 
 pub fn set_taskbar_visibility(visible: bool, always_on_top: bool) -> bool {
+    // The main process hides and restores every native taskbar, including the
+    // ones on secondary monitors. A satellite reports a hide as not done, so
+    // it never starts enforcing one, and a show as done, so disabling the dock
+    // still hides its own dock window.
+    if crate::multimon::is_satellite() {
+        return visible;
+    }
     // Delayed AppBar and tray callbacks cannot hide Windows' taskbar after the
     // dock has been disabled or while its tray is in use.
     if !visible
@@ -1214,6 +1221,8 @@ pub fn save_setting_file(
     let _guard = crate::state::SETTINGS_FILE_LOCK
         .lock()
         .map_err(|e| e.to_string())?;
+    // The main process and its satellites share this file.
+    let _shared = crate::multimon::CrossProcessLock::acquire("Local\\BloomSettingsFile");
     let mut settings = read_settings_file(path)?;
     settings.insert(key, value);
     write_settings_file(path, &settings)?;

@@ -1369,6 +1369,8 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
         let my_process_id = std::process::id();
         let mut last_monitor_update = Instant::now() - Duration::from_secs(5);
         let mut cached_scale = 1.0f64;
+        // Bounds of the monitor this process draws on (left, top, right, bottom).
+        let mut cached_target: Option<(i32, i32, i32, i32)> = None;
         // Re-check the native flyout every ~1.5s: picks up setting changes and
         // a host window recreated by an Explorer restart.
         let mut osd_sync_ticks = 0u32;
@@ -1381,8 +1383,18 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
             unsafe {
                 let now = Instant::now();
                 if now.duration_since(last_monitor_update) > Duration::from_millis(1000) {
-                    if let Some(m) = handle_visibility.primary_monitor().ok().flatten() {
+                    if let Some(m) = crate::multimon::target_monitor(&handle_visibility)
+                        .ok()
+                        .flatten()
+                    {
                         cached_scale = m.scale_factor();
+                        let (pos, size) = (m.position(), m.size());
+                        cached_target = Some((
+                            pos.x,
+                            pos.y,
+                            pos.x + size.width as i32,
+                            pos.y + size.height as i32,
+                        ));
                         last_monitor_update = now;
                     }
                 }
@@ -1412,7 +1424,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     )
                 };
                 let is_popup_menu = &foreground_class[..foreground_class_len as usize] == b"#32768";
-                if (foreground_pid == my_process_id || is_popup_menu)
+                if (crate::multimon::is_bloom_pid(foreground_pid) || is_popup_menu)
                     && !last_hwnd.is_invalid()
                     && IsWindow(Some(last_hwnd)).as_bool()
                     && IsWindowVisible(last_hwnd).as_bool()
@@ -1439,7 +1451,10 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     );
                     let class_str = std::str::from_utf8(&class_name[..len as usize]).unwrap_or("");
 
-                    let is_bloom = process_id == my_process_id || class_str.contains("Bloom");
+                    // The main process and its satellites are all Bloom.
+                    let is_bloom = process_id == my_process_id
+                        || class_str.contains("Bloom")
+                        || crate::multimon::is_bloom_pid(process_id);
                     let is_popup_menu = class_str == "#32768";
                     let is_visible = IsWindowVisible(hwnd).as_bool();
                     let is_iconic = IsIconic(hwnd).as_bool();
@@ -1565,7 +1580,19 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
 
                                 if GetMonitorInfoA(h_monitor, &mut mi).as_bool() {
                                     let screen_rect = mi.rcMonitor;
-                                    let is_primary = is_primary_monitor(mi.dwFlags);
+                                    // "Primary" here means the monitor this
+                                    // process's notch and dock are on.
+                                    let is_primary = if crate::multimon::is_satellite() {
+                                        cached_target
+                                            == Some((
+                                                screen_rect.left,
+                                                screen_rect.top,
+                                                screen_rect.right,
+                                                screen_rect.bottom,
+                                            ))
+                                    } else {
+                                        is_primary_monitor(mi.dwFlags)
+                                    };
                                     let is_maximized =
                                         IsZoomed(hwnd).as_bool() || (style & WS_MAXIMIZE.0) != 0;
                                     let is_maximized_standard =
@@ -1613,7 +1640,10 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                         should_overlap = false;
                                         if let Some(span) = overlap_span {
                                             should_overlap = window_reaches_dock(
-                                                span,
+                                                (
+                                                    span.0 + screen_rect.left,
+                                                    span.1 + screen_rect.left,
+                                                ),
                                                 (rect.left, rect.right, rect.bottom),
                                                 screen_rect.bottom - (56.0 * cached_scale) as i32,
                                             );
@@ -1622,7 +1652,8 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                         if let Ok(notch_rect_lock) = NOTCH_RECT.lock() {
                                             if let Some(nr) = *notch_rect_lock {
                                                 let scale = cached_scale;
-                                                let n_left = (nr.x as f64 * scale) as i32;
+                                                let n_left =
+                                                    screen_rect.left + (nr.x as f64 * scale) as i32;
                                                 let n_right =
                                                     n_left + (nr.width as f64 * scale) as i32;
                                                 let res_h = (36.0 * scale) as i32;
@@ -1862,6 +1893,10 @@ fn native_osd_windows() -> Vec<HWND> {
 /// Bloom's overlay replaces it, the flyout host is kept fully transparent and
 /// click-through instead; Explorer may still show it, but nothing is visible.
 pub fn set_native_osd_suppressed(suppress: bool) {
+    // The HUD overlay, and with it the native flyout, belongs to the main process.
+    if crate::multimon::is_satellite() {
+        return;
+    }
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetLayeredWindowAttributes, SetLayeredWindowAttributes, SetWindowLongW, LWA_ALPHA,
@@ -2164,8 +2199,8 @@ static MH_DOCK_EDGE_ARMED: AtomicBool = AtomicBool::new(false);
 /// coordinates.
 fn volume_mixer_physical_rect_for(app: &AppHandle) -> Option<(i32, i32, i32, i32)> {
     let (x, y, width, height) = (*crate::state::VOLUME_MIXER_RECT.lock().ok()?)?;
-    let ov_win = app.get_webview_window("overlay")?;
-    let monitor = ov_win.primary_monitor().ok().flatten()?;
+    app.get_webview_window("overlay")?;
+    let monitor = crate::multimon::target_monitor(app).ok().flatten()?;
     let scale = monitor.scale_factor();
     let pos = monitor.position();
     Some((
@@ -2196,8 +2231,7 @@ fn setup_volume_mixer_watchdog(app_handle: AppHandle) {
         if inside {
             continue;
         }
-        let at_left_edge = app_handle
-            .primary_monitor()
+        let at_left_edge = crate::multimon::target_monitor(&app_handle)
             .ok()
             .flatten()
             .is_some_and(|m| {
@@ -3092,7 +3126,7 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
 
         // Refresh cached monitor info every 1s
         if now - MH_LAST_MONITOR_UPDATE_MS.load(Ordering::Relaxed) > 1000 {
-            if let Ok(Some(monitor)) = app_handle.primary_monitor() {
+            if let Ok(Some(monitor)) = crate::multimon::target_monitor(app_handle) {
                 let pos = *monitor.position();
                 let size = *monitor.size();
                 *MH_CACHED_MON_POS.lock().unwrap() = Some((pos.x, pos.y));
@@ -3135,8 +3169,7 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
             let over_card = !at_left_edge
                 && !in_mixer
                 && MH_LAST_LEFT_EDGE_HOVER.load(Ordering::Relaxed) != 0
-                && app_handle
-                    .primary_monitor()
+                && crate::multimon::target_monitor(app_handle)
                     .ok()
                     .flatten()
                     .is_some_and(|m| {
@@ -3213,7 +3246,7 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
                 // are larger than 42x196 CSS px for non-default scales.
                 let bloom_scale = crate::utils::get_bloom_scale(app_handle);
                 let over_left = in_mixer
-                    || if let Ok(Some(m)) = ov_win.primary_monitor() {
+                    || if let Ok(Some(m)) = crate::multimon::target_monitor(app_handle) {
                         let ms = m.size();
                         let mp = m.position();
                         let sc = m.scale_factor() * bloom_scale;
@@ -3229,7 +3262,7 @@ fn process_mouse_position(app_handle: &AppHandle, cursor: windows::Win32::Founda
                         false
                     };
 
-                let over_right = if let Ok(Some(m)) = ov_win.primary_monitor() {
+                let over_right = if let Ok(Some(m)) = crate::multimon::target_monitor(app_handle) {
                     let ms = m.size();
                     let mp = m.position();
                     let sc = m.scale_factor() * bloom_scale;
@@ -3563,7 +3596,7 @@ pub fn sync_overlays(app: &AppHandle) {
     // Full-screen overlay — notches render at left/right edges via CSS
     // The window covers the entire primary monitor so it never needs repositioning
     if let Some(ov_win) = app.get_webview_window("overlay") {
-        if let Ok(Some(monitor)) = ov_win.primary_monitor() {
+        if let Ok(Some(monitor)) = crate::multimon::target_monitor(app) {
             let size = monitor.size();
             let pos = monitor.position();
             let _ = ov_win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
@@ -3576,7 +3609,7 @@ pub fn sync_overlays(app: &AppHandle) {
 }
 
 pub fn register_appbar(window: tauri::WebviewWindow) {
-    if let Ok(Some(monitor)) = window.app_handle().primary_monitor() {
+    if let Ok(Some(monitor)) = crate::multimon::target_monitor(window.app_handle()) {
         let m_size = monitor.size();
         let m_pos = monitor.position();
         let hwnd = window.hwnd().unwrap();
@@ -3677,7 +3710,7 @@ pub fn register_appbar(window: tauri::WebviewWindow) {
         tauri::async_runtime::spawn(async move {
             for _ in 0..10 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if let Ok(Some(_monitor)) = w.app_handle().primary_monitor() {
+                if let Ok(Some(_monitor)) = crate::multimon::target_monitor(w.app_handle()) {
                     // Reconcile rather than register directly: the notch mode
                     // may have changed while waiting for the monitor.
                     reconcile_main_appbar(w.app_handle());
@@ -3768,7 +3801,7 @@ fn register_dock_appbar_inner(window: tauri::WebviewWindow, attempt: i32) {
     if !crate::utils::dock_enabled() {
         return;
     }
-    if let Ok(Some(monitor)) = window.app_handle().primary_monitor() {
+    if let Ok(Some(monitor)) = crate::multimon::target_monitor(window.app_handle()) {
         let m_size = monitor.size();
         let m_pos = monitor.position();
         let Ok(hwnd) = window.hwnd() else {
@@ -3915,7 +3948,7 @@ fn register_dock_appbar_inner(window: tauri::WebviewWindow, attempt: i32) {
         tauri::async_runtime::spawn(async move {
             for _ in 0..10 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if let Ok(Some(_monitor)) = w.app_handle().primary_monitor() {
+                if let Ok(Some(_monitor)) = crate::multimon::target_monitor(w.app_handle()) {
                     register_dock_appbar(w);
                     break;
                 }
@@ -4308,11 +4341,14 @@ fn reposition_autohide_dock(app_handle: &AppHandle, dock_win: tauri::WebviewWind
             if ph <= 10 {
                 continue;
             }
-            let monitor_info = dock_clone.primary_monitor().ok().flatten().map(|m| {
-                let s = m.size();
-                let p = m.position();
-                (s.width as i32, s.height as i32, p.x, p.y)
-            });
+            let monitor_info = crate::multimon::target_monitor(&ah)
+                .ok()
+                .flatten()
+                .map(|m| {
+                    let s = m.size();
+                    let p = m.position();
+                    (s.width as i32, s.height as i32, p.x, p.y)
+                });
             if let Some((m_w, m_h, m_x, m_y)) = monitor_info {
                 let final_y = m_y + m_h - ph;
                 unsafe {
@@ -4443,6 +4479,8 @@ unsafe extern "system" fn display_monitor_proc(
         WM_DISPLAYCHANGE => {
             let now = get_now_ms();
             let last = LAST_DISPLAY_CHANGE_MS.load(Ordering::Relaxed);
+            // A monitor may have been added or removed.
+            crate::multimon::refresh();
             if now - last > 500 {
                 LAST_DISPLAY_CHANGE_MS.store(now, Ordering::Relaxed);
                 if let Some(app_handle) = DISPLAY_MONITOR_HANDLE.get() {
@@ -4562,6 +4600,16 @@ fn recover_from_webview_failure(handle: &AppHandle) {
     if SHUTTING_DOWN.load(Ordering::Relaxed)
         || RECOVERING_FROM_WEBVIEW_FAILURE.swap(true, Ordering::SeqCst)
     {
+        return;
+    }
+    // A satellite just leaves; the main process starts a fresh one (and stops
+    // trying if it keeps failing).
+    if crate::multimon::is_satellite() {
+        RECOVERING_FROM_WEBVIEW_FAILURE.store(false, Ordering::SeqCst);
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::multimon::satellite_shutdown(&handle, "webview failure");
+        });
         return;
     }
     let started = WEBVIEWS_WATCHED_AT.get().map(Instant::elapsed);

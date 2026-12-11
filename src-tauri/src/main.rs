@@ -7,6 +7,7 @@ mod commands;
 mod diagnostics;
 mod dock_extras;
 mod jack;
+mod multimon;
 mod services;
 mod settings_window;
 mod shelf;
@@ -50,59 +51,72 @@ fn main() {
         }
         return;
     }
+    // A satellite draws the notch and dock on one secondary monitor for the
+    // main process (see multimon.rs). It is not a second instance.
+    if !multimon::init_role_from_args() {
+        return;
+    }
+    let satellite = multimon::is_satellite();
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 
     // Single-instance enforcement
-    unsafe {
-        use windows::Win32::Foundation::{CloseHandle, GetLastError};
-        use windows::Win32::System::Threading::{
-            CreateEventW, CreateMutexW, OpenEventW, SetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
-        };
+    if !satellite {
+        unsafe {
+            use windows::Win32::Foundation::{CloseHandle, GetLastError};
+            use windows::Win32::System::Threading::{
+                CreateEventW, CreateMutexW, OpenEventW, SetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
+            };
 
-        let mutex_name: Vec<u16> = "BloomSingleInstance"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let event_name: Vec<u16> = "BloomOpenSettings"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+            let mutex_name: Vec<u16> = "BloomSingleInstance"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let event_name: Vec<u16> = "BloomOpenSettings"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
-        let h_mutex = CreateMutexW(None, true, windows::core::PCWSTR(mutex_name.as_ptr())).ok();
-        let err = GetLastError();
+            let h_mutex = CreateMutexW(None, true, windows::core::PCWSTR(mutex_name.as_ptr())).ok();
+            let err = GetLastError();
 
-        if err.0 == 183 {
-            // Another instance is already running — signal it to open settings
-            if let Ok(h_event) = OpenEventW(
-                SYNCHRONIZATION_ACCESS_RIGHTS(0x00100002),
+            if err.0 == 183 {
+                // Another instance is already running — signal it to open settings
+                if let Ok(h_event) = OpenEventW(
+                    SYNCHRONIZATION_ACCESS_RIGHTS(0x00100002),
+                    false,
+                    windows::core::PCWSTR(event_name.as_ptr()),
+                ) {
+                    let _ = SetEvent(h_event);
+                    let _ = CloseHandle(h_event);
+                }
+                if let Some(h) = h_mutex {
+                    let _ = CloseHandle(h);
+                }
+                return;
+            }
+
+            if let Ok(h_event) = CreateEventW(
+                None,
+                false,
                 false,
                 windows::core::PCWSTR(event_name.as_ptr()),
             ) {
-                let _ = SetEvent(h_event);
-                let _ = CloseHandle(h_event);
+                let _ = SINGLE_INSTANCE_EVENT_HANDLE.set(h_event.0 as isize);
             }
             if let Some(h) = h_mutex {
-                let _ = CloseHandle(h);
+                let _ = SINGLE_INSTANCE_MUTEX_HANDLE.set(h.0 as isize);
             }
-            return;
-        }
-
-        if let Ok(h_event) = CreateEventW(
-            None,
-            false,
-            false,
-            windows::core::PCWSTR(event_name.as_ptr()),
-        ) {
-            let _ = SINGLE_INSTANCE_EVENT_HANDLE.set(h_event.0 as isize);
-        }
-        if let Some(h) = h_mutex {
-            let _ = SINGLE_INSTANCE_MUTEX_HANDLE.set(h.0 as isize);
         }
     }
 
     diagnostics::initialize();
+    let mut context = tauri::generate_context!();
+    if !multimon::prepare_satellite_config(context.config_mut()) {
+        // The monitor this satellite was started for is already gone.
+        return;
+    }
     setup_brightness_worker();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -225,8 +239,13 @@ fn main() {
             usb::usb_list_devices,
             jack::jack_list_devices
         ])
-        .setup(|app| {
-            init_taskbar_marker(app.handle());
+        .setup(move |app| {
+            // The native taskbar belongs to the main process: a satellite
+            // neither hides it nor restores it, and must not act on the
+            // marker the main process keeps while the taskbar is hidden.
+            if !satellite {
+                init_taskbar_marker(app.handle());
+            }
             // Populate the settings cache before anything else: a webview can
             // invoke save_setting as soon as it loads, which happens before the
             // rest of this hook runs.
@@ -234,7 +253,7 @@ fn main() {
             // Crash-recovery: if a previous session was force-killed while the native
             // taskbar was hidden, restore it now. Runs before the frontend re-hides it
             // (init_dock fires after a delay), so the flag must be removed first.
-            if taskbar_marker_exists() {
+            if !satellite && taskbar_marker_exists() {
                 restore_taskbar_after_crash();
                 NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
             }
@@ -242,7 +261,7 @@ fn main() {
             // Update check on startup (non-blocking). Always runs so the UI can
             // show an update badge; auto-install only happens when the user
             // enabled it and the release has aged past the rollout gate.
-            {
+            if !satellite {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     updater::run_startup_check(app_handle).await;
@@ -376,8 +395,10 @@ fn main() {
             trigger_app_scan();
             let tx = setup_system_worker(app.handle().clone());
             let _ = COMMAND_SENDER.set(tx.clone());
-            services::setup_keyboard_hook(app.handle().clone());
-            setup_taskbar_hook();
+            if !satellite {
+                services::setup_keyboard_hook(app.handle().clone());
+                setup_taskbar_hook();
+            }
             setup_audio_visualization(app.handle().clone());
             setup_settings_watcher(app.handle().clone());
             diagnostics::record("services_ready", "hooks and settings watcher initialized");
@@ -385,6 +406,14 @@ fn main() {
             bluetooth::setup_bluetooth_notifications(app.handle().clone());
             usb::setup_usb_notifications(app.handle().clone());
             jack::setup_jack_notifications(app.handle().clone());
+
+            // One satellite per secondary monitor in the main process; the
+            // main-process watcher in a satellite.
+            multimon::start(app.handle().clone());
+            if satellite {
+                // The tray icon and the second-instance signal exist once.
+                return Ok(());
+            }
 
             // Listen for second-instance signal to open settings
             if let Some(&h_event) = SINGLE_INSTANCE_EVENT_HANDLE.get() {
@@ -422,6 +451,7 @@ fn main() {
                         "quit" => {
                             diagnostics::record("shutdown", "source=tray");
                             SHUTTING_DOWN.store(true, Ordering::Relaxed);
+                            multimon::shutdown_satellites();
                             crate::commands::release_appbars(&ah);
                             set_taskbar_visibility(true, true);
                             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
@@ -432,6 +462,7 @@ fn main() {
                         "restart" => {
                             diagnostics::record("restart", "source=tray");
                             SHUTTING_DOWN.store(true, Ordering::Relaxed);
+                            multimon::shutdown_satellites();
                             crate::commands::release_appbars(&ah);
                             if let Some(w) = ah.get_webview_window("settings") {
                                 let _ = w.destroy();
@@ -462,11 +493,14 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application");
     app.run(|_, event| {
         if let tauri::RunEvent::Exit = event {
-            diagnostics::record("exit", "restoring native taskbar");
+            multimon::shutdown_satellites();
+            if !multimon::is_satellite() {
+                diagnostics::record("exit", "restoring native taskbar");
+            }
             set_taskbar_visibility(true, true);
             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
             set_native_osd_suppressed(false);

@@ -229,14 +229,17 @@ pub async fn init_dock(app: AppHandle, mode: String) {
                         .outer_size()
                         .map(|s| s.height as i32)
                         .unwrap_or(0);
-                    let monitor_info = dock_clone.primary_monitor().ok().flatten().map(|m| {
-                        let s = m.size();
-                        let p = m.position();
-                        (
-                            tauri::PhysicalSize::new(s.width, s.height),
-                            tauri::PhysicalPosition::new(p.x, p.y),
-                        )
-                    });
+                    let monitor_info = crate::multimon::target_monitor(dock_clone.app_handle())
+                        .ok()
+                        .flatten()
+                        .map(|m| {
+                            let s = m.size();
+                            let p = m.position();
+                            (
+                                tauri::PhysicalSize::new(s.width, s.height),
+                                tauri::PhysicalPosition::new(p.x, p.y),
+                            )
+                        });
 
                     if hwnd_val != 0 {
                         if let Some((m_size, m_pos)) = monitor_info {
@@ -392,14 +395,17 @@ pub async fn change_dock_mode(app: AppHandle, mode: String) {
                             .outer_size()
                             .map(|s| s.height as i32)
                             .unwrap_or(0);
-                        let monitor_info = dock_clone.primary_monitor().ok().flatten().map(|m| {
-                            let s = m.size();
-                            let p = m.position();
-                            (
-                                tauri::PhysicalSize::new(s.width, s.height),
-                                tauri::PhysicalPosition::new(p.x, p.y),
-                            )
-                        });
+                        let monitor_info = crate::multimon::target_monitor(dock_clone.app_handle())
+                            .ok()
+                            .flatten()
+                            .map(|m| {
+                                let s = m.size();
+                                let p = m.position();
+                                (
+                                    tauri::PhysicalSize::new(s.width, s.height),
+                                    tauri::PhysicalPosition::new(p.x, p.y),
+                                )
+                            });
 
                         if hwnd_val != 0 {
                             if let Some((m_size, m_pos)) = monitor_info {
@@ -509,7 +515,7 @@ pub async fn change_notch_mode(app: AppHandle, mode: String) {
             });
         }
         // Reposition window to span the full primary monitor so CSS justify-content:center works
-        if let Ok(Some(monitor)) = main_win.primary_monitor() {
+        if let Ok(Some(monitor)) = crate::multimon::target_monitor(&app) {
             let m_pos = monitor.position();
             let m_size = monitor.size();
             let scale = monitor.scale_factor();
@@ -1931,6 +1937,34 @@ pub async fn get_app_icon(
     Ok(file_icon)
 }
 
+/// The pinned-apps file as this process last read or wrote it. The main
+/// process and its satellites share the file, so the settings watcher compares
+/// against this to tell another dock's change from this dock's own.
+static PINNED_SEEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn remember_pinned(content: &str) {
+    if let Ok(mut seen) = PINNED_SEEN.lock() {
+        *seen = Some(content.to_string());
+    }
+}
+
+/// True when the pinned-apps file no longer matches what this process's dock
+/// last loaded or saved. A dock that has not loaded its pins yet has nothing
+/// to refresh.
+fn pinned_changed_elsewhere(content: &str) -> bool {
+    let Ok(mut seen) = PINNED_SEEN.lock() else {
+        return false;
+    };
+    match seen.as_deref() {
+        None => false,
+        Some(known) if known == content => false,
+        Some(_) => {
+            *seen = Some(content.to_string());
+            true
+        }
+    }
+}
+
 #[tauri::command]
 pub fn save_pinned_apps(app: AppHandle, apps: Vec<AppInfo>) -> Result<(), String> {
     let path = app
@@ -1949,6 +1983,7 @@ pub fn save_pinned_apps(app: AppHandle, apps: Vec<AppInfo>) -> Result<(), String
     }
     let content = serde_json::to_string(&apps).map_err(|e| e.to_string())?;
     crate::utils::atomic_write_file(&path, content.as_bytes())?;
+    remember_pinned(&content);
     Ok(())
 }
 
@@ -1982,6 +2017,7 @@ pub async fn load_pinned_apps(app: AppHandle) -> Vec<AppInfo> {
         .join("pinned_apps.json");
     if let Ok(content) = std::fs::read_to_string(path) {
         if let Ok(apps) = serde_json::from_str::<Vec<AppInfo>>(&content) {
+            remember_pinned(&content);
             return tauri::async_runtime::spawn_blocking(move || refresh_pinned_names(apps))
                 .await
                 .unwrap_or_default();
@@ -2226,6 +2262,11 @@ pub fn hide_native_osd() {
 
 #[tauri::command]
 pub fn open_settings_window(app: AppHandle) {
+    // Settings is one window for the whole desktop, owned by the main process.
+    if crate::multimon::is_satellite() {
+        crate::multimon::notify_main("settings");
+        return;
+    }
     // WebView2 creation must run off the Windows UI thread, including tray callbacks.
     tauri::async_runtime::spawn_blocking(move || {
         let result = crate::settings_window::with_window(&app, |win, created| {
@@ -2276,7 +2317,7 @@ pub fn set_splash_fullscreen(app: AppHandle, fullscreen: bool) {
     if let Some(win) = app.get_webview_window("overlay") {
         if fullscreen {
             let _ = win.hide();
-            if let Ok(Some(monitor)) = win.primary_monitor() {
+            if let Ok(Some(monitor)) = crate::multimon::target_monitor(&app) {
                 let size = monitor.size();
                 let pos = monitor.position();
                 let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
@@ -3097,8 +3138,15 @@ pub fn release_appbars(handle: &AppHandle) {
 /// handlers so that any shutdown path (including Task Manager's WM_CLOSE) behaves
 /// identically.
 pub fn restore_taskbar_and_exit(handle: &AppHandle) {
+    // A satellite closing (its monitor went away, or its window was closed)
+    // must not give the taskbar back while the main dock is still up.
+    if crate::multimon::is_satellite() {
+        crate::multimon::satellite_shutdown(handle, "window closed");
+        return;
+    }
     crate::diagnostics::record("shutdown", "restoring taskbar and releasing AppBars");
     SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    crate::multimon::shutdown_satellites();
     release_appbars(handle);
     set_taskbar_visibility(true, true);
     NATIVE_TASKBAR_HIDDEN.store(false, Ordering::Relaxed);
@@ -3113,13 +3161,23 @@ pub fn restore_taskbar_and_exit(handle: &AppHandle) {
 
 #[tauri::command]
 pub async fn quit_bloom(handle: AppHandle) {
+    // Quit on any monitor's dock quits Bloom as a whole.
+    if crate::multimon::is_satellite() {
+        crate::multimon::notify_main("quit");
+        return;
+    }
     restore_taskbar_and_exit(&handle);
 }
 
 #[tauri::command]
 pub async fn restart_bloom(handle: AppHandle) {
+    if crate::multimon::is_satellite() {
+        crate::multimon::notify_main("restart");
+        return;
+    }
     crate::diagnostics::record("restart", "restoring taskbar and releasing AppBars");
     SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    crate::multimon::shutdown_satellites();
     release_appbars(&handle);
     if let Some(w) = handle.get_webview_window("settings") {
         let _ = w.destroy();
@@ -3923,6 +3981,7 @@ pub fn setup_settings_watcher(app: AppHandle) {
         Err(_) => return,
     };
     let settings_path = config_dir.join("settings.json");
+    let pinned_path = config_dir.join("pinned_apps.json");
 
     // Initialize SETTINGS_CACHE if not yet set (backup for race with init_settings_cache)
     let _ = crate::state::SETTINGS_CACHE.set(std::sync::Mutex::new(HashMap::new()));
@@ -4027,6 +4086,13 @@ pub fn setup_settings_watcher(app: AppHandle) {
                             serde_json::json!({ "key": key, "value": null }),
                         );
                     }
+                }
+
+                // A dock on another monitor pinned, unpinned or reordered apps.
+                if std::fs::read_to_string(&pinned_path)
+                    .is_ok_and(|content| pinned_changed_elsewhere(&content))
+                {
+                    let _ = app.emit("pinned-apps-external-changed", ());
                 }
             }
 
@@ -4377,9 +4443,27 @@ pub async fn get_tray_apps() -> Vec<crate::tray::TrayApp> {
         .unwrap_or_default()
 }
 
+/// Tray icons live in the native taskbar, which only the main process can
+/// expose, so a satellite hands the interaction to it and waits for the menu
+/// to close like a local call would.
+fn tray_interact(tray_id: &str, context_menu: bool) -> Result<(), String> {
+    if crate::multimon::is_satellite() {
+        return crate::multimon::request_main(
+            if context_menu {
+                "tray-menu"
+            } else {
+                "tray-activate"
+            },
+            tray_id,
+            std::time::Duration::from_secs(75),
+        );
+    }
+    crate::tray::interact(tray_id, context_menu)
+}
+
 #[tauri::command]
 pub async fn show_tray_context_menu(tray_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || crate::tray::interact(&tray_id, true))
+    tauri::async_runtime::spawn_blocking(move || tray_interact(&tray_id, true))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -4460,7 +4544,7 @@ pub async fn open_system_action(action: SystemAction) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn activate_tray_icon(tray_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || crate::tray::interact(&tray_id, false))
+    tauri::async_runtime::spawn_blocking(move || tray_interact(&tray_id, false))
         .await
         .map_err(|e| e.to_string())?
 }

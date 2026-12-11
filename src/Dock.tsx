@@ -456,6 +456,16 @@ const Dock = memo(function Dock() {
 			} catch (_) {}
 		});
 
+		// Each monitor's dock is its own process (multimon.rs) sharing one
+		// pinned-apps file; pick up a change made on another monitor's dock.
+		const unlistenPinnedElsewhere = listen("pinned-apps-external-changed", async () => {
+			try {
+				const pinned = await invoke<AppInfo[]>("load_pinned_apps");
+				setPinnedApps(pinned.map((a) => ({ ...a, is_pinned: true })));
+				pinned.forEach((app) => fetchIcon(app.path, app.name));
+			} catch (_) {}
+		});
+
 		const unlistenOverlap = listen<boolean>("dock-overlap", (event) => {
 			setIsOverlapped(event.payload);
 		});
@@ -475,6 +485,7 @@ const Dock = memo(function Dock() {
 		return () => {
 			unlistenOverlap.then((f) => f());
 			unlistenInstalledApps.then((f) => f());
+			unlistenPinnedElsewhere.then((f) => f());
 			unlistenEdgeHover.then((f) => f());
 			unlistenVisibility.then((f) => f());
 			unlistenMaximized.then((f) => f());
