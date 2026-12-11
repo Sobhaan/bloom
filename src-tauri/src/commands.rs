@@ -2624,6 +2624,13 @@ pub fn open_system_tray() {
     });
 }
 
+/// `media-update` leaves out artwork the notch already has. A notch that
+/// reloaded has none, and asks for the next update to carry it again.
+#[tauri::command]
+pub fn media_resend_artwork() {
+    MEDIA_ARTWORK_RESEND.store(true, Ordering::Relaxed);
+}
+
 #[tauri::command]
 pub fn media_play_pause() {
     if let Some(sender) = COMMAND_SENDER.get() {

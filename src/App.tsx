@@ -414,6 +414,8 @@ interface MediaInfo {
 	is_playing: boolean;
 	has_media: boolean;
 	artwork?: string[];
+	/** The backend left the artwork out because it has not changed. */
+	artwork_unchanged?: boolean;
 	position_ms?: number;
 	duration_ms?: number;
 	seek_enabled?: boolean;
@@ -2599,11 +2601,21 @@ function App() {
 		};
 	}, []);
 
+	// The backend sends a track's artwork once and then leaves it out: it is a
+	// large data URI and an update arrives every two seconds while music plays.
+	const lastArtworkRef = useRef<string[] | undefined>(undefined);
+
 	// Native Windows Media Controls - Listen for updates from background worker
 	useEffect(() => {
 		const unlisten = listen<MediaInfo>("media-update", (event) => {
-			const info = event.payload;
+			let info = event.payload;
 			if (!info) return;
+			if (info.artwork_unchanged) {
+				if (lastArtworkRef.current) info = { ...info, artwork: lastArtworkRef.current };
+				else invoke("media_resend_artwork").catch(() => {});
+			} else {
+				lastArtworkRef.current = info.artwork;
+			}
 
 			setMediaInfo((prev) => {
 				// Find if artwork changed by checking the first element

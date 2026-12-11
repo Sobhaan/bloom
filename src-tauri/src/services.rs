@@ -747,6 +747,7 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                     let fft = planner.plan_fft_forward(FFT_SIZE);
 
                     let mut last_device_check = std::time::Instant::now();
+                    let mut bars_moving = false;
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(32));
 
@@ -767,8 +768,25 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                             }
                         }
 
-                        // Skip all heavy processing if nothing is playing
-                        if !ANY_MEDIA_PLAYING.load(Ordering::Relaxed) {
+                        // Skip all heavy processing if nothing is playing, or
+                        // if the notch that draws the bars is off screen (hidden
+                        // in smart/peek mode, or behind a fullscreen app).
+                        if !ANY_MEDIA_PLAYING.load(Ordering::Relaxed)
+                            || !NOTCH_IS_VISIBLE.load(Ordering::Relaxed)
+                            || CURRENT_FOREGROUND_FULLSCREEN.load(Ordering::Relaxed)
+                            || FULLSCREEN_APP_IN_FRONT.load(Ordering::Relaxed)
+                        {
+                            // Bars that stop mid-height look stuck; send them
+                            // to rest once when the updates stop.
+                            if bars_moving {
+                                bars_moving = false;
+                                let _ = app_handle.emit(
+                                    "audio-visualization",
+                                    AudioVisualizationData {
+                                        frequencies: vec![0.18; NUM_BANDS],
+                                    },
+                                );
+                            }
                             // Still gotta clear the buffer to avoid lag when it starts
                             loop {
                                 let len = match capture_client.GetNextPacketSize() {
@@ -801,6 +819,10 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                         }
 
                         let mut device_invalidated = false;
+                        // Each 32 ms tick holds about three analysis frames
+                        // (512 samples each). Only the newest can ever be
+                        // drawn, so only that one is sent to the notch.
+                        let mut latest_frame: Option<[f32; NUM_BANDS]> = None;
                         loop {
                             let packet_length = match capture_client.GetNextPacketSize() {
                                 Ok(len) => len,
@@ -906,17 +928,22 @@ pub fn setup_audio_visualization(app_handle: AppHandle) {
                                             output[band_idx] = output[band_idx].clamp(0.18, 1.0);
                                             prev_values[band_idx] = output[band_idx];
                                         }
-                                        let _ = app_handle.emit(
-                                            "audio-visualization",
-                                            AudioVisualizationData {
-                                                frequencies: output.to_vec(),
-                                            },
-                                        );
+                                        latest_frame = Some(output);
                                         buffer_pos = 0;
                                     }
                                 }
                                 let _ = capture_client.ReleaseBuffer(num_frames);
                             }
+                        }
+
+                        if let Some(frame) = latest_frame {
+                            bars_moving = true;
+                            let _ = app_handle.emit(
+                                "audio-visualization",
+                                AudioVisualizationData {
+                                    frequencies: frame.to_vec(),
+                                },
+                            );
                         }
 
                         if device_invalidated {
@@ -980,6 +1007,8 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
             let mut last_processed_media = std::time::Instant::now();
             let mut last_device_check = std::time::Instant::now();
             #[allow(clippy::type_complexity)]
+            // The artwork the notch currently holds, as last sent in full.
+            let mut art_delivered: Option<String> = None;
             let mut last_emitted_info: Option<(
                 String,
                 String,
@@ -1246,6 +1275,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                                 is_playing,
                                                 has_media: true,
                                                 artwork,
+                                                artwork_unchanged: false,
                                                 position_ms,
                                                 duration_ms,
                                                 seek_enabled,
@@ -1269,18 +1299,28 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                         is_playing: false,
                         has_media: false,
                         artwork: None,
+                        artwork_unchanged: false,
                         position_ms: 0,
                         duration_ms: 0,
                         seek_enabled: false,
                         position_updated_at: 0,
                     });
                     let art_str = current.artwork.as_ref().and_then(|a| a.first()).cloned();
-                    if last_emitted_info.as_ref().is_none_or(|(t, a, p, h, art, pos, _dur)| {
+                    let resend_art = MEDIA_ARTWORK_RESEND.swap(false, Ordering::Relaxed);
+                    if resend_art || last_emitted_info.as_ref().is_none_or(|(t, a, p, h, art, pos, _dur)| {
                         t != &current.title || a != &current.artist || p != &current.is_playing || h != &current.has_media || art != &art_str ||
                         // For position: emit if >1s difference (avoid spamming on every poll)
                         (*pos - current.position_ms).abs() > 1000
                     }) {
-                        let _ = handle_system.emit("media-update", current.clone());
+                        // Send a track's artwork once; the notch keeps it.
+                        let mut update = current.clone();
+                        if !resend_art && art_str.is_some() && art_delivered == art_str {
+                            update.artwork = None;
+                            update.artwork_unchanged = true;
+                        } else {
+                            art_delivered = art_str.clone();
+                        }
+                        let _ = handle_system.emit("media-update", update);
                         ANY_MEDIA_PLAYING.store(current.is_playing, Ordering::Relaxed);
                         last_emitted_info = Some((current.title, current.artist, current.is_playing, current.has_media, art_str, current.position_ms, current.duration_ms));
                     }
@@ -1507,6 +1547,7 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 let mut should_notch_overlap = false;
                 let mut should_maximized = false;
                 let mut current_is_fs = false;
+                let mut fullscreen_anywhere = false;
 
                 // Cheap check every tick: the foreground hwnd doesn't change when
                 // the user clicks maximize, so without this the adaptive dock
@@ -1624,6 +1665,9 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                                         && rect.bottom >= screen_rect.bottom;
 
                                     // Truly fullscreen means client covers screen, OR window matches screen but is not just a standard maximized window
+                                    fullscreen_anywhere = (is_client_fullscreen
+                                        || is_matches_screen)
+                                        && !is_maximized_standard;
                                     current_is_fs = is_primary
                                         && (is_client_fullscreen || is_matches_screen)
                                         && !is_maximized_standard;
@@ -1699,6 +1743,16 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 CURRENT_NOTCH_OVERLAP
                     .store(if should_notch_overlap { 1 } else { 0 }, Ordering::Relaxed);
                 CURRENT_FOREGROUND_FULLSCREEN.store(current_is_fs, Ordering::Relaxed);
+                FULLSCREEN_APP_IN_FRONT.store(
+                    fullscreen_anywhere
+                        && get_setting_str(
+                            &handle_visibility,
+                            "bloom-visualizer-pause-in-fullscreen",
+                        )
+                        .as_deref()
+                            != Some("false"),
+                    Ordering::Relaxed,
+                );
 
                 if Some(effective_dock_overlap) != last_dock_overlap
                     || last_emit.elapsed() >= Duration::from_secs(3)

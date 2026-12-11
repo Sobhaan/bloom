@@ -27,6 +27,10 @@ pub struct MediaInfo {
     pub is_playing: bool,
     pub has_media: bool,
     pub artwork: Option<Vec<String>>,
+    /// Set instead of repeating `artwork` when the notch already has it: the
+    /// artwork is a large data URI and updates go out every two seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artwork_unchanged: bool,
     #[serde(default)]
     pub position_ms: i64,
     #[serde(default)]

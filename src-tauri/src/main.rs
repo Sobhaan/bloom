@@ -146,6 +146,7 @@ fn main() {
             media_next,
             media_previous,
             media_seek,
+            media_resend_artwork,
             open_media_source_app,
             init_dock,
             toggle_dock,
