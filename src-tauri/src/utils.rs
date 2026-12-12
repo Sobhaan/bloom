@@ -1302,9 +1302,18 @@ pub fn dock_enabled() -> bool {
 /// cursor update, which also restores the bits if tao rewrites the extended
 /// style (it does on its own flag changes, such as show and hide). Returns
 /// whether it changed anything.
+///
+/// A layered window that never had SetLayeredWindowAttributes called is
+/// skipped by hit testing, so clicks fall through to the window below even
+/// with WS_EX_TRANSPARENT clear. The overlay is layered from creation and was
+/// hit by this: its HUDs showed but took no clicks. Opaque attributes keep the
+/// WebView's own transparency and make the window hit-testable. Clearing
+/// WS_EX_LAYERED drops the attributes, so they are restored after any change.
 pub fn set_click_through(hwnd: HWND, ignore: bool) -> bool {
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+        GetLayeredWindowAttributes, GetWindowLongPtrW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
     };
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -1313,6 +1322,9 @@ pub fn set_click_through(hwnd: HWND, ignore: bool) -> bool {
             return false;
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted as isize);
+        if GetLayeredWindowAttributes(hwnd, None, None, None).is_err() {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
         true
     }
 }
