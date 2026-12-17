@@ -2271,35 +2271,48 @@ fn volume_mixer_physical_rect_for(app: &AppHandle) -> Option<(i32, i32, i32, i32
 /// outside the mixer would leave it open indefinitely. This watchdog re-checks
 /// the position and closes the card as soon as the cursor is off it.
 fn setup_volume_mixer_watchdog(app_handle: AppHandle) {
+    static PENDING: AtomicBool = AtomicBool::new(false);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(200));
         if SHUTTING_DOWN.load(Ordering::Relaxed) {
             continue;
         }
-        let Some((rx, ry, rw, rh)) = volume_mixer_physical_rect_for(&app_handle) else {
-            continue;
-        };
-        let mut pt = windows::Win32::Foundation::POINT::default();
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
-            continue;
-        }
-        let inside = pt.x >= rx && pt.x <= rx + rw && pt.y >= ry && pt.y <= ry + rh;
-        if inside {
+        // Cheap check here; the window and monitor lookups run on the main thread.
+        if !crate::state::VOLUME_MIXER_RECT
+            .lock()
+            .is_ok_and(|rect| rect.is_some())
+        {
             continue;
         }
-        let at_left_edge = crate::multimon::target_monitor(&app_handle)
-            .ok()
-            .flatten()
-            .is_some_and(|m| {
-                let pos = m.position();
-                let size = m.size();
-                pt.x <= pos.x + 8 && pt.y >= pos.y && pt.y <= pos.y + size.height as i32
-            });
-        if !at_left_edge && MH_LAST_LEFT_EDGE_HOVER.swap(0, Ordering::Relaxed) != 0 {
-            MH_LEFT_EXPIRY_MS.store(0, Ordering::Relaxed);
-            let _ = app_handle.emit("volume-edge-hover", false);
-        }
+        on_main_thread(&app_handle, &PENDING, check_volume_mixer);
     });
+}
+
+/// Main thread only (see `on_main_thread`).
+fn check_volume_mixer(app_handle: &AppHandle) {
+    let Some((rx, ry, rw, rh)) = volume_mixer_physical_rect_for(app_handle) else {
+        return;
+    };
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    let inside = pt.x >= rx && pt.x <= rx + rw && pt.y >= ry && pt.y <= ry + rh;
+    if inside {
+        return;
+    }
+    let at_left_edge = crate::multimon::target_monitor(app_handle)
+        .ok()
+        .flatten()
+        .is_some_and(|m| {
+            let pos = m.position();
+            let size = m.size();
+            pt.x <= pos.x + 8 && pt.y >= pos.y && pt.y <= pos.y + size.height as i32
+        });
+    if !at_left_edge && MH_LAST_LEFT_EDGE_HOVER.swap(0, Ordering::Relaxed) != 0 {
+        MH_LEFT_EXPIRY_MS.store(0, Ordering::Relaxed);
+        let _ = app_handle.emit("volume-edge-hover", false);
+    }
 }
 
 fn now_ms() -> i64 {
@@ -2314,12 +2327,51 @@ fn now_ms() -> i64 {
 /// stationary — a native drag-out ends with the pointer outside the notch but
 /// the webview never saw it leave.
 pub fn refresh_main_interaction(app_handle: &AppHandle) {
-    let mut pt = windows::Win32::Foundation::POINT::default();
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+    // Called from an async command (a Tokio thread), so hop to the main thread.
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    on_main_thread(app_handle, &PENDING, |app| {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let fg_fs = CURRENT_FOREGROUND_FULLSCREEN.load(Ordering::Relaxed);
+        update_main_interaction(app, pt, now_ms(), fg_fs);
+    });
+}
+
+/// The AppHandle that `on_main_thread` hands to its closures. Set on the main
+/// thread in `setup_mouse_hook` and only ever read there.
+static MAIN_THREAD_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+/// Runs `f` on the main (event loop) thread, at most one queued call per
+/// `pending` flag; a call made while one is still queued is dropped, which is
+/// fine for these polls because the next one comes a few ms later.
+///
+/// Why: Tauri's window handles (`get_webview_window`, `Webview::window`, ...)
+/// clone the runtime context, which holds tao's event-loop target, and that is
+/// an `Rc`: not thread safe. Cloning it from Bloom's background pollers many
+/// times a second raced with the event loop's own clones and drops, the count
+/// eventually wrapped, and Rust aborted the process (0xC000001D in
+/// `WryHandle::clone` / `Context::clone`, seen 2026-12-12..16). Sending the
+/// work here touches only the event-loop proxy, which is thread safe, and the
+/// closure must not capture an AppHandle (moving one in would clone it off the
+/// main thread), so it gets the one stored in `MAIN_THREAD_APP_HANDLE`.
+fn on_main_thread<F>(app_handle: &AppHandle, pending: &'static AtomicBool, f: F)
+where
+    F: FnOnce(&AppHandle) + Send + 'static,
+{
+    if pending.swap(true, Ordering::AcqRel) {
         return;
     }
-    let fg_fs = CURRENT_FOREGROUND_FULLSCREEN.load(Ordering::Relaxed);
-    update_main_interaction(app_handle, pt, now_ms(), fg_fs);
+    let sent = app_handle.run_on_main_thread(move || {
+        pending.store(false, Ordering::Release);
+        if let Some(app) = MAIN_THREAD_APP_HANDLE.get() {
+            f(app);
+        }
+    });
+    if sent.is_err() {
+        pending.store(false, Ordering::Release);
+    }
 }
 
 /// True while a screen-capture UI (Windows Snipping Tool) has a visible window.
@@ -2438,6 +2490,8 @@ pub fn setup_mouse_hook(app_handle: AppHandle) {
     if MOUSE_HOOK_UPDATES.set(updates).is_err() {
         return;
     }
+    // Called from Tauri's setup hook, i.e. on the main thread, so this clone is safe.
+    let _ = MAIN_THREAD_APP_HANDLE.set(app_handle.clone());
     setup_volume_mixer_watchdog(app_handle.clone());
     setup_dock_edge_watchdog(app_handle.clone());
     setup_top_edge_watchdog(app_handle.clone());
@@ -2452,8 +2506,12 @@ pub fn setup_mouse_hook(app_handle: AppHandle) {
                         if let Some(remaining) = frame.checked_sub(last_processed.elapsed()) {
                             std::thread::sleep(remaining);
                         }
-                        let cursor = unpack_cursor(MOUSE_HOOK_CURSOR.load(Ordering::Relaxed));
-                        process_mouse_position(&app_handle, cursor);
+                        // Read the cursor on the main thread so a queued call uses the latest position.
+                        static PENDING: AtomicBool = AtomicBool::new(false);
+                        on_main_thread(&app_handle, &PENDING, |app| {
+                            let cursor = unpack_cursor(MOUSE_HOOK_CURSOR.load(Ordering::Relaxed));
+                            process_mouse_position(app, cursor);
+                        });
                         last_processed = Instant::now();
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2815,7 +2873,11 @@ fn setup_top_edge_watchdog(app_handle: AppHandle) {
             continue;
         }
         let fg_fs = CURRENT_FOREGROUND_FULLSCREEN.load(Ordering::Relaxed);
-        update_main_interaction(&app_handle, pt, now_ms(), fg_fs);
+        let now = now_ms();
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        on_main_thread(&app_handle, &PENDING, move |app| {
+            update_main_interaction(app, pt, now, fg_fs)
+        });
     });
 }
 
@@ -3061,7 +3123,11 @@ fn setup_dock_edge_watchdog(app_handle: AppHandle) {
             continue;
         }
         let fg_fs = CURRENT_FOREGROUND_FULLSCREEN.load(Ordering::Relaxed);
-        update_dock_interaction(&app_handle, pt, now_ms(), fg_fs);
+        let now = now_ms();
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        on_main_thread(&app_handle, &PENDING, move |app| {
+            update_dock_interaction(app, pt, now, fg_fs)
+        });
     });
 }
 
